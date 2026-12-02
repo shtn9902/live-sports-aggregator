@@ -1,98 +1,82 @@
-# Live Sports Match Data Aggregator — Design Document
+# Design Notes
 
-## 1. Overview & Architecture
+This document walks through how the live match aggregator stores state, handles messy upstream feeds, and how it would evolve past a single node.
 
-The Live Sports Match Data Aggregator consolidates live cricket score snapshots and ball-by-ball commentary from two heterogeneous upstream feeds:
+## Why PostgreSQL (and nothing else)
 
-- **Provider A (Push / Webhook):** Delivers discrete ball/score events via `POST /webhooks/provider-a` with at-least-once semantics, potential duplicate `deliveryId` retries, out-of-order arrival, and post-event revisions.
-- **Provider B (Pull / Polling):** Exposes `GET /provider/matches/{id}/score` and `GET /provider/matches/{id}/commentary`, polled sequentially by an internal background worker.
+For this problem, the hard part isn't throughput — it's making sure duplicate webhooks, out-of-order deliveries, and concurrent updates don't leave match state broken or inconsistent with our deduplication log.
 
-Normalized state is persisted in PostgreSQL and exposed to downstream clients through read endpoints (`GET /matches`, `GET /matches/{id}`, `GET /matches/{id}/score`, `GET /matches/{id}/commentary`) scoped strictly to `PRIMARY_PROVIDER`.
+Using PostgreSQL 16 as both the store and the coordination layer keeps the local setup simple (no Kafka, Redis, or extra workers) while giving us two things we actually need:
 
----
+1. **Single-transaction deduplication + state updates.** A push delivery records its `delivery_id` and updates the match snapshot/commentary in the same `pgx.Tx`. Either both commit or neither does.
+2. **Atomic tuple comparisons.** Postgres supports `(EXCLUDED.sequence, EXCLUDED.revision) > (provider_snapshots.sequence, provider_snapshots.revision)` directly inside `ON CONFLICT ... DO UPDATE ... WHERE`. The database decides whether an incoming update wins under a row lock, so we don't need application-level mutexes or distributed locks.
 
-## 2. Database Choice
+## Data model
 
-**PostgreSQL 16** was chosen as the sole state store and coordination primitive:
+The schema (`migrations/001_init.sql`) splits canonical matches from per-provider data:
 
-- **ACID Transactions:** Push deduplication (`processed_deliveries`) and state mutations (`provider_snapshots`, `provider_commentary`) commit or roll back together in a single transaction, eliminating split-brain states between dedup logs and match state.
-- **Native Row-Value Tuple Comparisons:** PostgreSQL natively supports `(EXCLUDED.sequence, EXCLUDED.revision) > (provider_snapshots.sequence, provider_snapshots.revision)` inside `ON CONFLICT ... DO UPDATE ... WHERE`, making monotonic ordering atomic at the storage engine level.
-- **Crash Durability:** Committed writes survive process crashes and container restarts without requiring external brokers (Kafka, RabbitMQ) or distributed caches (Redis).
+- `matches` holds canonical match IDs (`match-1001`) and a `default_status` (`scheduled`). That lets `GET /matches` and `GET /matches/{id}` return `status: "scheduled"` and `score: null` cleanly before any provider sends the first ball.
+- `provider_matches` maps `(provider, provider_match_id)` to `match_id`, keeping external IDs (`a-match-1001`, `b-match-1001`) out of the client API.
+- `processed_deliveries` is keyed by `(provider, delivery_id)` for push idempotency.
+- `provider_snapshots` is keyed by `(provider, match_id)` and stores only the latest accepted snapshot. `overs` is kept as raw `TEXT` — cricket overs like `"1.6"` or `"0.5"` can carry provider-specific quirks, so we never parse or validate it.
+- `provider_commentary` is keyed by `(provider, match_id, ball_id)` with an index on `(provider, match_id, sequence ASC, ball_id ASC)`. Keeping each ball as its own row lets a delayed ball (`seq=3`) slot right in between `seq=2` and `seq=4`, and lets a later revision (`rev=2`) overwrite the text of an existing ball in place.
 
----
+## Concurrency & race conditions
 
-## 3. Data Model & Schema Rationale
+Webhook requests can arrive concurrently on separate HTTP goroutines. Rather than serializing writes in Go memory (which breaks the moment you run two aggregator replicas), we let Postgres row locks serialize conflicting writes.
 
-The schema separates canonical match identity from provider-specific feeds:
+If `sequence=4` and `sequence=3` arrive at the same time on two different requests, both run `INSERT ... ON CONFLICT DO UPDATE ... WHERE (EXCLUDED.sequence, EXCLUDED.revision) > (...)`. Whichever reaches the row first commits `(4, 1)`; the second request wakes up, re-evaluates the `WHERE` clause against `(4, 1)`, sees `3 > 4` is false, and becomes a no-op.
 
-1. **`matches`**: Canonical match catalog (`id`, `default_status`). Allows clients to query scheduled matches before any provider snapshot arrives (`status = 'scheduled'`, `score = null`).
-2. **`provider_matches`**: Maps `(provider, provider_match_id) -> match_id`. Decouples external IDs (`a-match-1001`, `b-match-1001`) from internal canonical IDs (`match-1001`).
-3. **`processed_deliveries`**: Keyed by `(provider, delivery_id)`. Guarantees idempotent handling of push webhook retries.
-4. **`provider_snapshots`**: Keyed by `(provider, match_id)`. Stores only the latest accepted `(sequence, revision)` score snapshot per provider and match. `overs` is stored verbatim as `TEXT` (an opaque provider-supplied string) and is never parsed or recalculated.
-5. **`provider_commentary`**: Keyed by `(provider, match_id, ball_id)` with a composite index `(provider, match_id, sequence ASC, ball_id ASC)`. Supports late out-of-order ball insertion and in-place revision corrections without duplicating balls.
+On the polling side, Provider B's poller runs in a single sequential loop (`PollOnce` per tick), so two poll cycles don't overlap and race each other.
 
----
+## Idempotency: push vs. poll
 
-## 4. Concurrency & Race Condition Prevention
+Push and poll feeds behave differently, so they handle idempotency differently:
 
-Concurrent webhook deliveries or overlapping writes are serialized safely by PostgreSQL without application-level distributed locks:
+- **Push (Provider A):** Every webhook carries a `deliveryId`. Inside the transaction, we first resolve `providerMatchId` (returning `404` if unknown so garbage doesn't fill `processed_deliveries`), then run `INSERT INTO processed_deliveries ... ON CONFLICT DO NOTHING`. If `RowsAffected() == 0`, we commit and return `200 OK` immediately without touching snapshots or commentary.
+- **Poll (Provider B):** Polling endpoints don't have delivery IDs; consecutive polls routinely return the exact same score and commentary list. Instead of tracking poll IDs, idempotency falls out of the `WHERE` guards: equal `(sequence, revision)` on snapshots and `EXCLUDED.revision > provider_commentary.revision` on commentary evaluate to false, leaving stored rows untouched with zero duplicate commentary entries.
 
-- **Single-Transaction Atomicity:** Every push event executes inside one `pgx.Tx`.
-- **Row-Level Conflict Locking:** `INSERT ... ON CONFLICT DO UPDATE ... WHERE ...` acquires the row lock on the target `(provider, match_id)` or `(provider, match_id, ball_id)` key inside PostgreSQL. If two goroutines race with `(sequence=4, revision=1)` and `(sequence=3, revision=1)`, whichever commits first sets the state and the `WHERE` predicate guarantees the older tuple can never overwrite the newer tuple.
-- **Sequential Poller:** Provider B's poller runs in a single loop (`PollOnce` per tick), preventing overlapping HTTP poll cycles from racing against each other.
+Provider B's `asOf` timestamp is saved as metadata only. Ordering always uses `(sequence, revision)`, so a stale snapshot `(9, 1)` with a newer `asOf` timestamp still loses to `(11, 1)`.
 
----
+## Push vs. poll semantics & error handling
 
-## 5. Idempotency
+For `POST /webhooks/provider-a`:
+- Bad JSON, missing fields, or an invalid status enum returns `400 Bad Request`.
+- An unmapped `providerMatchId` returns `404 Not Found`.
+- A database failure returns `500 Internal Server Error` so Provider A knows to retry.
+- `200 OK` is sent **only after** `tx.Commit` succeeds.
 
-Idempotency is enforced differently for push vs. pull ingestion:
+For Provider B polling:
+- `PollOnce` fetches both `/score` and `/commentary` and validates them in memory before opening a DB transaction.
+- If either request times out, returns `503 Service Unavailable` (or any non-`200`), or returns invalid JSON, the poller logs the error and exits the cycle without touching the database. The last good score and commentary stay queryable.
 
-- **Push (Webhook):** `INSERT INTO processed_deliveries (provider, delivery_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`. If `RowsAffected() == 0`, the transaction commits immediately and returns `200 OK` without touching `provider_snapshots` or `provider_commentary`. Because the dedup insert and state upserts share one transaction, a crash before commit leaves neither recorded (allowing safe retry), while a crash after commit records both.
-- **Pull (Polling):** Polling does not carry unique `deliveryId`s and routinely returns identical state across consecutive polls. Idempotency is achieved naturally via the monotonic `WHERE` guards: equal `(sequence, revision)` on snapshots and `EXCLUDED.revision > provider_commentary.revision` on commentary evaluate to false on repeated or stale responses, performing zero state regressions and zero duplicate commentary rows.
+## Provider precedence & sequence isolation
 
----
+Provider A's sequence numbers and Provider B's sequence numbers are completely independent — `sequence=4` from Provider A cannot be compared against `sequence=999` from Provider B.
 
-## 6. Push vs. Poll & Crash / ACK Semantics
+Because `provider_snapshots` and `provider_commentary` both include `provider` in their primary key, both feeds ingest into their own isolated rows. Client read endpoints filter strictly on `provider = PRIMARY_PROVIDER` (defaulting to `provider-a`). Even if Provider B has `sequence=999`, it never overwrites Provider A's view, and switching `PRIMARY_PROVIDER=provider-b` fails over cleanly without re-ingesting anything.
 
-- **Acknowledge After Commit:** `POST /webhooks/provider-a` returns `200 OK` **only after** `tx.Commit(ctx)` succeeds. If the database is unavailable or the transaction fails, the endpoint returns `500 Internal Server Error` so Provider A retries delivery.
-- **Validation vs. Mapping Errors:** Malformed JSON or invalid enum values return `400 Bad Request`; unknown `providerMatchId` returns `404 Not Found` (preventing unmapped garbage from entering `processed_deliveries`).
-- **Polling Resilience:** Provider B fetches both `/score` and `/commentary` and validates payloads in memory before opening a transaction. On any network error, timeout, or non-`200` status (such as `503 Service Unavailable`), the poller logs the failure and aborts the cycle without touching PostgreSQL.
+## Failure recovery
 
----
+- **Crash before DB commit:** The Postgres transaction rolls back automatically. Nothing is written to `processed_deliveries` or the match tables, so Provider A's retry succeeds cleanly.
+- **Crash after DB commit, before sending HTTP 200:** Provider A retries with the same `deliveryId`, hits `processed_deliveries`, and gets `200 OK` without double-applying the event.
+- **Container/process restart:** State lives in Postgres (`pgdata` volume). On startup, `AUTO_MIGRATE=true` runs the idempotent schema/seed SQL and the server picks up where it left off.
+- **DB outage:** `/health` returns `503`, webhooks return `500` (triggering retries), and polling cycles fail without corrupting stored state.
 
-## 7. Provider Precedence & Sequence Isolation
+## Caching
 
-Providers operate on independent, non-comparable sequence spaces (`sequence=4` on Provider A cannot be compared against `sequence=999` on Provider B). Therefore:
+There is no in-memory or Redis cache in this implementation. Locally, Postgres handles indexed single-row lookups (`(provider, match_id)`) in well under a millisecond, and skipping a cache eliminates stale-read edge cases and invalidation plumbing.
 
-- Both `provider_snapshots` and `provider_commentary` partition keys by `provider`.
-- Client read queries (`GET /matches`, `GET /matches/{id}`, `GET /matches/{id}/score`, `GET /matches/{id}/commentary`) filter strictly on `provider = PRIMARY_PROVIDER` (default `provider-a`).
-- Provider B continues ingesting in the background into its own rows, enabling instant failover by changing `PRIMARY_PROVIDER=provider-b` without cross-provider sequence corruption.
+At higher traffic, a read-through cache (Redis or CDN edge caching) keyed by `(primary_provider, match_id)` makes sense:
+- Cache `/matches/{id}/score` with a very short TTL (1–2s) or invalidate via Postgres `LISTEN/NOTIFY` whenever a snapshot tuple actually advances.
+- Cache commentary pages or use cursor pagination so clients only pull deltas.
 
----
+## First bottleneck & scaling up
 
-## 8. Failure Recovery
+If this grew to hundreds of concurrent live matches and heavy fan read traffic, the first bottleneck would be **single-primary Postgres contention**: thousands of `GET /score` and `GET /commentary` queries competing for CPU and connections with write transactions, alongside a single sequential Provider B polling loop falling behind as the match list grows.
 
-- **Aggregator Crash Before DB Commit:** Transaction rolls back automatically; `processed_deliveries` has no entry; Provider A retries and succeeds cleanly.
-- **Aggregator Crash After DB Commit (Before HTTP 200 ACK):** Provider A retries with the same `deliveryId`; `processed_deliveries` deduplicates it and returns `200 OK` without double-applying state.
-- **Aggregator Restart:** All state lives in PostgreSQL (`pgdata` volume). On startup, `AUTO_MIGRATE=true` runs idempotent DDL (`IF NOT EXISTS` / `ON CONFLICT DO NOTHING`) and resumes serving immediately.
-- **Database Outage:** `/health` returns `503`, webhooks return `500` (signaling retry), and polling cycles fail safely without corrupting state.
-
----
-
-## 9. Caching Strategy
-
-- **Why Omitted Locally:** For a single-node local deployment, omitting an in-memory or Redis cache avoids stale-read bugs, cache invalidation races, and operational complexity while PostgreSQL easily handles thousands of indexed point lookups per second.
-- **At Scale:** Introduce a read-through cache (Redis or CDN edge caching) keyed by `(primary_provider, match_id)`:
-  - **Score Reads:** Short TTL (e.g., 1–2s) or event-driven invalidation via PostgreSQL `LISTEN/NOTIFY` / transactional outbox upon snapshot advancement.
-  - **Commentary Reads:** Cache immutable completed pages or use cursor-based `after_sequence` queries so clients only fetch new/updated balls rather than full match history.
-
----
-
-## 10. Bottlenecks & Scaling to Hundreds of Concurrent Matches
-
-- **First Expected Bottleneck:** Under heavy fan read traffic and hundreds of concurrent live matches, the first bottleneck is **single-primary PostgreSQL CPU/connection contention** (heavy `GET /matches/{id}/score` and `/commentary` reads competing with write transactions, plus sequential single-goroutine Provider B polling timing out as match count grows).
-- **Scaling Plan:**
-  1. **Read Replicas + Caching:** Route client `GET` traffic to PostgreSQL read replicas behind a read-through Redis cache / CDN with short TTLs and request coalescing (`singleflight`).
-  2. **Cursor-Based Commentary Pagination:** Add `?afterSequence=N` / `ETag` support to `GET /matches/{id}/commentary` so clients avoid re-fetching hundreds of historical balls every second.
-  3. **Partitioned Polling Workers:** Replace the single sequential Provider B loop with a bounded worker pool sharded by `match_id` (consistent hashing) with per-match rate limits and circuit breakers.
-  4. **Stateless Horizontal Scaling:** Because all deduplication and ordering invariants live in PostgreSQL, multiple stateless `aggregator` API instances can scale horizontally behind a load balancer immediately.
+To scale from here without changing the core correctness model:
+1. **Separate reads from writes:** Route client `GET` traffic to Postgres read replicas behind Redis/CDN caching with request coalescing (`singleflight`) so hot matches don't stampede the DB.
+2. **Paginate commentary:** Add cursor-based fetching (`?afterSequence=N`) and `ETag` / `If-None-Match` headers to `GET /matches/{id}/commentary` instead of returning the whole match history on every poll.
+3. **Shard the poller:** Replace the single `PollOnce` loop with a bounded worker pool partitioned by `match_id`, adding per-match timeouts and circuit breakers for flaky upstream providers.
+4. **Scale the API horizontally:** Since all deduplication and ordering invariants live in Postgres rather than in process memory, you can run multiple `aggregator` instances behind a load balancer right away.
