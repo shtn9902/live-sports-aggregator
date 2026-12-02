@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# Local environment overrides
+.env
+.env.*
+
+# Go build & test artifacts
+/bin/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# IDE / Editor
+.vscode/
+.idea/
